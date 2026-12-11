@@ -8,6 +8,7 @@ import { shouldSync, touchedFields } from "../services/moodle/autosync.js";
 import { assertHandlerSucceeded } from "../services/moodle/worker.js";
 import { moodleUsernameFor } from "../services/moodle/store.js";
 import { verifyMainWebsiteSyncToken, verifyMainWebsiteSyncSignature } from "../services/moodle/config.js";
+import { groupMemberIdsFromResponse } from "../services/moodle/groupMembers.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
@@ -77,6 +78,21 @@ test("autosync recognizes relevant nested fields and ignores sync status", () =>
 test("Moodle identity is stable and not derived from email", () => {
   assert.equal(moodleUsernameFor({ role: "student", id: "abc-123" }), "sm_s_abc123");
   assert.equal(moodleUsernameFor({ role: "teacher", id: "abc-123" }), "sm_t_abc123");
+});
+
+test("Moodle group membership parses userids arrays across response wrappers", () => {
+  assert.deepEqual(
+    [...groupMemberIdsFromResponse([{ groupid: 4, userids: [12, "13"] }])],
+    ["12", "13"],
+  );
+  assert.deepEqual(
+    [...groupMemberIdsFromResponse({ groups: { groupid: 4, userids: [12, 13] } })],
+    ["12", "13"],
+  );
+  assert.deepEqual(
+    [...groupMemberIdsFromResponse({ groups: [{ members: [{ id: 12 }, { userid: 13 }] }] })],
+    ["12", "13"],
+  );
 });
 
 test("queue supports leases, stale-worker guards, and coalesced reruns", () => {

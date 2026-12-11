@@ -32,6 +32,7 @@ import config from "./config.js";
 import { audit } from "./audit.js";
 import { callWs } from "./client.js";
 import { getCourseIdsFor } from "./courseMapper.js";
+import { groupMemberIdsFromResponse } from "./groupMembers.js";
 import { enqueue } from "./queue.js";
 import logger from "../../utils/logger.js";
 // Register the models whose refs we populate below (ClassGroup.students ->
@@ -243,8 +244,8 @@ export async function ensureClassGroupMoodleGroup({ classGroupId, courseId } = {
   if (!groupId) return null;
 
   const scope = await syncGroupMembers({ groupId, group, idnumber, name, courseId, created });
-  groupScopeCache.set(cacheKey, scope);
-  logger.info(`[MOODLE] class-group scope ready: ${name} -> moodle group ${groupId} (course ${courseId}, ${scope.studentsWithMoodle} student(s))`);
+  if (!scope.membersFailed && !scope.membershipSyncFailed) groupScopeCache.set(cacheKey, scope);
+  logger.info(`[MOODLE] class-group scope ${scope.membersFailed || scope.membershipSyncFailed ? "incomplete" : "ready"}: ${name} -> moodle group ${groupId} (course ${courseId}, ${scope.studentsWithMoodle} student(s), ${scope.membersAdded} added, ${scope.membersFailed} failed)`);
   return scope;
 }
 
@@ -258,6 +259,8 @@ async function syncGroupMembers({ groupId, group, idnumber, name, courseId, crea
   const studentIds = (group.students || []).map((s) => String(s?._id || s)).filter(Boolean);
   let studentsWithMoodle = 0;
   let membersAdded = 0;
+  let membersFailed = 0;
+  let membershipSyncFailed = false;
   let teacherWithMoodle = false;
   try {
     const links = studentIds.length
@@ -285,17 +288,10 @@ async function syncGroupMembers({ groupId, group, idnumber, name, courseId, crea
     let existingMembers = null; // null = unknown -> attempt the batch add anyway
     try {
       const res = await callWs("core_group_get_group_members", { "groupids[0]": groupId });
-      // Moodle returns [{ groupid, userids: [id, ...] }] for this function. Older
-      // or alternate shapes nest members under .groups[].members with a per-member
-      // id/userid — handle both so dedup actually works.
-      const rows = Array.isArray(res) ? res : res?.groups || [];
-      const ids = [];
-      for (const row of rows) {
-        if (Array.isArray(row?.userids)) ids.push(...row.userids);
-        else if (Array.isArray(row?.members)) ids.push(...row.members.map((m) => m?.id ?? m?.userid));
-      }
-      existingMembers = new Set(ids.map((n) => String(n)).filter((n) => n && n !== "undefined"));
-    } catch { /* listing not permitted -> try the add */ }
+      existingMembers = groupMemberIdsFromResponse(res);
+    } catch (err) {
+      logger.warn(`[MOODLE] could not list members for group ${groupId}; will try adding members: ${err?.message || err}`);
+    }
 
     const toAdd = wanted.filter((uid) => existingMembers === null || !existingMembers.has(String(uid)));
     if (toAdd.length) {
@@ -307,21 +303,32 @@ async function syncGroupMembers({ groupId, group, idnumber, name, courseId, crea
       try {
         await callWs("core_group_add_group_members", params);
         membersAdded = toAdd.length;
-      } catch {
+      } catch (err) {
         // Moodle rejects the WHOLE batch when any member is already present, so
         // retry one-by-one: one stale membership must not block the class.
+        logger.warn(`[MOODLE] batch add failed for group ${groupId}; retrying ${toAdd.length} member(s) individually: ${err?.message || err}`);
         for (const uid of toAdd) {
           try {
             await callWs("core_group_add_group_members", { "members[0][groupid]": groupId, "members[0][userid]": uid });
             membersAdded += 1;
-          } catch { /* already a member, or not addable */ }
+          } catch (retryErr) {
+            membersFailed += 1;
+            logger.warn(`[MOODLE] could not add a member to group ${groupId}: ${retryErr?.message || retryErr}`);
+          }
         }
       }
     }
+    if (membersFailed) {
+      logger.warn(`[MOODLE] group ${groupId} membership sync incomplete: ${membersAdded} added, ${membersFailed} failed`);
+    }
   } catch (err) {
+    membershipSyncFailed = true;
     logger.warn(`[MOODLE] group membership sync failed for class group ${group.code || group._id}: ${err?.message || err}`);
   }
-  return { groupId, name, idnumber, courseId: Number(courseId), created, studentsWithMoodle, teacherWithMoodle, membersAdded };
+  return {
+    groupId, name, idnumber, courseId: Number(courseId), created,
+    studentsWithMoodle, teacherWithMoodle, membersAdded, membersFailed, membershipSyncFailed,
+  };
 }
 
 /** Test/ops hook: drop the process-local scope cache (e.g. after group changes). */
