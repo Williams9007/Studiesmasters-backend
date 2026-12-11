@@ -291,8 +291,22 @@ async function syncGroupMembers({ groupId, group, idnumber, name, courseId, crea
       const rows = Array.isArray(res) ? res : res?.groups || [];
       const ids = [];
       for (const row of rows) {
-        if (Array.isArray(row?.userids)) ids.push(...row.userids);
-        else if (Array.isArray(row?.members)) ids.push(...row.members.map((m) => m?.id ?? m?.userid));
+        // Moodle can return userids as either an array or a scalar userid
+        if (Array.isArray(row?.userids)) {
+          ids.push(...row.userids);
+        } else if (row?.userids != null) {
+          ids.push(row.userids);
+        }
+
+        // Fallback: older or alternate Moodle shapes nest members under .members
+        // with per-member id/userid — handle both scalar and array cases.
+        if (Array.isArray(row?.members)) {
+          ids.push(...row.members.map((m) => m?.id ?? m?.userid));
+        } else if (Array.isArray(row?.members) === false && row?.members != null) {
+          // Single member object with id or userid
+          const m = row.members;
+          ids.push(m?.id ?? m?.userid);
+        }
       }
       existingMembers = new Set(ids.map((n) => String(n)).filter((n) => n && n !== "undefined"));
     } catch { /* listing not permitted -> try the add */ }
